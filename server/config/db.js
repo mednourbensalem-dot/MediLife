@@ -24,7 +24,6 @@ async function connectDB() {
     console.log("Database: medilife");
 
     return database;
-
   } catch (error) {
     console.error("MongoDB connection failed:", error.message);
     throw error;
@@ -39,4 +38,16 @@ function getDB() {
   return database;
 }
 
-module.exports = { connectDB, getDB };
+function getClient() {
+  if (!client) {
+    throw new Error("MongoDB client is not connected");
+  }
+
+  return client;
+}
+
+module.exports = {
+  connectDB,
+  getDB,
+  getClient
+};
