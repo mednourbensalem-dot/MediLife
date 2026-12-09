@@ -7,6 +7,13 @@
 let DB = Store.load();
 let ME = null;
 let LANG = localStorage.getItem('ml.lang') || 'en';
+const DEMO_MODE = !!(window.MEDILIFE_CONFIG && window.MEDILIFE_CONFIG.demoMode);
+const API = window.MediLifeAPI;
+let ADMIN_USERS = null;
+let ADMIN_LOADING = false;
+
+// In production the API is the only source of administrators.
+if (!DEMO_MODE) DB.users = DB.users.filter(u => u.role !== 'admin');
 
 const CAL = { y: null, m: null, sel: null, st: '', v: 'month' };
 let CURRENT = { page: '', arg: null };
@@ -32,6 +39,47 @@ const toM = s => +s.slice(0, 2) * 60 + +s.slice(3);
 const fromM = m => pad2(Math.floor(m / 60)) + ':' + pad2(m % 60);
 const fd = f => Object.fromEntries(new FormData(f));
 const U = id => DB.users.find(u => u.id === id) || { id, name: 'Unknown', spec: '', role: 'patient' };
+const apiId = u => String((u && (u._id || u.backendId || u.id)) || '');
+const isMe = u => !!u && apiId(u) === (ME && (ME.backendId || ME.id));
+
+function adoptUser(apiUser) {
+  const email = String(apiUser.email || '').toLowerCase();
+  let local = DB.users.find(u => u.email === email);
+
+  if (!local) {
+    local = {
+      id: apiUser._id || uid(apiUser.role === 'doctor' ? 'd' : apiUser.role === 'admin' ? 'a' : 'p'),
+      role: apiUser.role,
+      name: apiUser.name || email,
+      email,
+      active: true,
+      phone: '',
+      emergency: '',
+      dob: '',
+      blood: '',
+      allergies: [],
+      conditions: [],
+      access: []
+    };
+
+    if (apiUser.role === 'doctor') {
+      local.spec = 'General Medicine';
+      local.room = '';
+      local.hours = { start: '09:00', end: '17:00', days: [1, 2, 3, 4, 5] };
+    }
+
+    DB.users.push(local);
+  }
+
+  local.name = apiUser.name || local.name;
+  local.email = email;
+  local.role = apiUser.role || local.role;
+  local.active = apiUser.active !== false;
+  local.backendId = apiUser._id ? String(apiUser._id) : local.backendId;
+  local.remote = true;
+
+  return local;
+}
 const MON = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 const MON3 = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const DOW = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -639,7 +687,7 @@ function renderShell() {
         </div>
       </header>
       <main class="view" id="view" tabindex="-1"></main>
-      <div class="app-note">${icon('lock')}<span><b>Prototype.</b> Simulated sign-in, fictional records and browser-only storage. Do not enter real patient data.</span></div>
+      <div class="app-note">${icon('lock')}<span><b>Sample records.</b> Account access uses the secured API. Clinical views still use sample records in this browser. Do not enter real patient data.</span></div>
     </div>
   </div>`;
   setActiveNav(CURRENT.page || 'dashboard');
@@ -740,21 +788,51 @@ function demo(e) {
   f.email.value = e;
   f.pass.value = 'demo';
 }
-function doLogin(f) {
+async function doLogin(f) {
   const v = fd(f);
-  const u = DB.users.find(x => x.email === String(v.email).trim().toLowerCase() && x.pass === v.pass);
-  if (!u) { toast('Email or password is incorrect', 'error'); return false; }
-  if (!u.active) { toast('This account is waiting for administrator approval', 'error'); return false; }
-  ME = u;
-  sessionStorage.setItem('ml.me', u.id);
-  log('Signed in');
-  LAST_ROUTE = '';
-  if (location.hash === '#/dashboard') go();
-  else location.hash = '#/dashboard';
-  toast('Welcome back, ' + u.name.split(' ')[0]);
+  const email = String(v.email).trim().toLowerCase();
+
+  if (DEMO_MODE) {
+    const u = DB.users.find(x => x.email === email && x.pass === v.pass);
+    if (!u) { toast('Email or password is incorrect', 'error'); return false; }
+    if (!u.active) { toast('This account is waiting for administrator approval', 'error'); return false; }
+    ME = u;
+    sessionStorage.setItem('ml.me', u.id);
+    log('Signed in');
+    LAST_ROUTE = '';
+    if (location.hash === '#/dashboard') go();
+    else location.hash = '#/dashboard';
+    toast('Welcome back, ' + u.name.split(' ')[0]);
+    return false;
+  }
+
+  if (!API || !API.configured) {
+    toast('The API is not configured. Set MEDILIFE_API_URL.', 'error');
+    return false;
+  }
+
+  try {
+    const data = await API.login(email, v.pass);
+    ME = adoptUser(data.user);
+    ADMIN_USERS = null;
+    sessionStorage.setItem('ml.me', ME.id);
+    log('Signed in');
+    LAST_ROUTE = '';
+    if (location.hash === '#/dashboard') go();
+    else location.hash = '#/dashboard';
+    toast('Welcome back, ' + ME.name.split(' ')[0]);
+  } catch (error) {
+    toast(error.message, 'error');
+  }
+
   return false;
 }
 function demoSignIn(email) {
+  if (!DEMO_MODE) {
+    toast('Demo access is disabled. Sign in with your account.', 'error');
+    return;
+  }
+
   const u = DB.users.find(x => x.email === email && x.active);
   if (!u) return toast('Demo account unavailable', 'error');
   ME = u;
@@ -767,7 +845,9 @@ function demoSignIn(email) {
 }
 function logout() {
   if (ME) log('Signed out');
+  if (API) API.logout();
   ME = null;
+  ADMIN_USERS = null;
   sessionStorage.removeItem('ml.me');
   closeDialog();
   closePalette();
@@ -777,16 +857,39 @@ function logout() {
   else go();
   toast('You are signed out', 'info');
 }
-function doReg(f) {
+async function doReg(f) {
   const v = fd(f);
   const email = String(v.email).trim().toLowerCase();
-  if (DB.users.some(u => u.email === email)) { toast('An account already uses this email', 'error'); return false; }
-  DB.users.push({ id: uid('p'), role: 'patient', name: v.name.trim(), email, pass: v.pass, active: false, phone: '', emergency: '', dob: '', blood: '', allergies: [], conditions: [], access: [] });
-  DB.users.filter(u => u.role === 'admin').forEach(a => notify(a.id, 'Registration request: ' + v.name.trim()));
-  log('Registration requested');
-  save();
-  location.hash = '#/login';
-  toast('Request sent — an administrator will approve it', 'info');
+
+  if (v.pass.length < 8) {
+    toast('Use at least 8 characters for the password', 'error');
+    return false;
+  }
+
+  if (DEMO_MODE) {
+    if (DB.users.some(u => u.email === email)) { toast('An account already uses this email', 'error'); return false; }
+    DB.users.push({ id: uid('p'), role: 'patient', name: v.name.trim(), email, pass: v.pass, active: false, phone: '', emergency: '', dob: '', blood: '', allergies: [], conditions: [], access: [] });
+    DB.users.filter(u => u.role === 'admin').forEach(a => notify(a.id, 'Registration request: ' + v.name.trim()));
+    log('Registration requested');
+    save();
+    location.hash = '#/login';
+    toast('Request sent — an administrator will approve it', 'info');
+    return false;
+  }
+
+  if (!API || !API.configured) {
+    toast('The API is not configured. Set MEDILIFE_API_URL.', 'error');
+    return false;
+  }
+
+  try {
+    await API.register(v.name.trim(), email, v.pass);
+    location.hash = '#/login';
+    toast('Request sent — an administrator will approve it', 'info');
+  } catch (error) {
+    toast(error.message, 'error');
+  }
+
   return false;
 }
 function needConsentNote() {
@@ -1388,7 +1491,7 @@ function calToday() {
 }
 function settings() {
   const p = ME.prefs || {};
-  return pageHead('Settings', 'Profile, language, privacy and demo tools', liveChip()) +
+  return pageHead('Settings', 'Profile, language, privacy and sample-data tools', liveChip()) +
     `<div class="settings-grid">
       <div class="stack">
         <div class="card">
@@ -1406,8 +1509,8 @@ function settings() {
           <label class="check" style="margin-bottom:8px"><input type="checkbox" ${p.rem !== false ? 'checked' : ''} onchange="setPref('rem',this.checked)"> <span><b>Appointment reminders</b><br><span class="hint">Notify me before upcoming visits</span></span></label>
           <label class="check"><input type="checkbox" ${p.stats ? 'checked' : ''} onchange="setPref('stats',this.checked)"> <span><b>Anonymised statistics</b><br><span class="hint">Help the clinic spot no-show patterns, without identities</span></span></label>
           <div class="divider"></div>
-          <div class="form-actions"><button class="btn btn--outline btn--sm" onclick="exportMe()">${icon('download')} Export my data</button><button class="btn btn--danger btn--sm" onclick="resetDemo()">Reset demo data</button></div>
-          <p class="hint" style="margin-top:10px">Everything here lives in this browser only. This is a fictional prototype, not a medical record system.</p>
+          <div class="form-actions"><button class="btn btn--outline btn--sm" onclick="exportMe()">${icon('download')} Export my data</button><button class="btn btn--danger btn--sm" onclick="resetDemo()">Reset sample records</button></div>
+          <p class="hint" style="margin-top:10px">Account access is enforced by the MediLife API. Clinical views still use fictional sample records in this browser.</p>
         </div>
       </div>
       <div class="stack">
@@ -1421,7 +1524,7 @@ function settings() {
             <div><dt>Clinic</dt><dd>${esc(DB.clinic.name)}</dd></div>
             <div><dt>Hours</dt><dd>${esc(DB.clinic.hours)}</dd></div>
             <div><dt>Phone</dt><dd>${esc(DB.clinic.phone)}</dd></div>
-            <div><dt>Mode</dt><dd>Local prototype</dd></div>
+            <div><dt>Mode</dt><dd>Server accounts · sample records</dd></div>
           </dl>
           <div class="form-actions" style="margin-top:14px"><button class="btn btn--outline btn--sm" onclick="logout()">${icon('logout')} Sign out</button></div>
         </div>
@@ -1429,24 +1532,76 @@ function settings() {
       </div>
     </div>`;
 }
+async function loadAdminUsers() {
+  if (DEMO_MODE) {
+    ADMIN_USERS = DB.users;
+    return;
+  }
+
+  if (!API || !API.configured) {
+    ADMIN_USERS = [];
+    toast('The API is not configured. Set MEDILIFE_API_URL.', 'error');
+    return;
+  }
+
+  if (ADMIN_LOADING) return;
+
+  ADMIN_LOADING = true;
+
+  try {
+    const data = await API.listUsers();
+    ADMIN_USERS = data.users || [];
+  } catch (error) {
+    ADMIN_USERS = [];
+    toast(error.message, 'error');
+  }
+
+  ADMIN_LOADING = false;
+
+  if (ME && ME.role === 'admin') go({ quiet: true });
+}
+
+function refreshAdminUsers() {
+  ADMIN_USERS = null;
+  ADMIN_LOADING = false;
+  loadAdminUsers();
+}
+
 function users() {
-  const pending = DB.users.filter(u => !u.active);
-  const rows = DB.users.map(u => `<tr data-q="${esc((u.name + ' ' + u.email + ' ' + u.role).toLowerCase())}">
-    <td><div class="name-cell">${avatar(u, 32)}<div><b>${esc(u.name)}</b><small>${esc(u.email)}</small></div></div></td>
-    <td><select class="select" onchange="setRole('${u.id}',this.value)" ${u.id === ME.id ? 'disabled' : ''}>${['patient', 'doctor', 'admin'].map(r => `<option value="${r}" ${r === u.role ? 'selected' : ''}>${r}</option>`).join('')}</select></td>
-    <td>${u.active ? '<span class="pill pill--completed"><span class="dot"></span>Active</span>' : '<span class="pill pill--pending"><span class="dot"></span>Pending</span>'}</td>
-    <td>${u.role === 'doctor' ? esc(u.spec || '') : u.phone ? esc(u.phone) : '—'}</td>
-    <td class="right"><div class="cell-actions">${u.id === ME.id ? '<span class="hint tiny">You</span>' : `<button class="btn btn--${u.active ? 'danger' : 'primary'} btn--sm" onclick="toggleUser('${u.id}')">${u.active ? 'Deactivate' : 'Activate'}</button>`}</div></td>
-  </tr>`).join('');
-  return pageHead('Users & roles', DB.users.length + ' accounts · ' + pending.length + ' waiting for approval', `${liveChip()}<button class="btn btn--primary" onclick="addUserDialog()">${icon('plus')} Create account</button>`) +
-    (pending.length ? `<div class="card" style="margin-bottom:16px"><div class="card-head"><div><h2>Awaiting approval</h2><p>New registrations do not access clinical data until approved</p></div><span class="pill pill--pending">${pending.length} pending</span></div>
-      ${pending.map(u => `<div class="list-row" style="cursor:default">${avatar(u, 32)}<div style="min-width:0"><b>${esc(u.name)}</b><small>${esc(u.email)} · patient registration</small></div><button class="btn btn--primary btn--sm" onclick="approveUser('${u.id}')">Approve</button></div>`).join('')}
-    </div>` : '') +
-    `<div class="card">
-      <div class="toolbar"><label class="search-field" style="margin:0"><span class="input-wrap">${icon('search')}<input class="input" type="search" placeholder="Search people, email, role…" oninput="filterCards(this)"></span></label>
-      <span class="hint">Administrators can manage accounts but never see clinical notes.</span></div>
-      <div class="table-wrap"><table><thead><tr><th>Person</th><th>Role</th><th>Status</th><th>Details</th><th class="right">Access</th></tr></thead><tbody>${rows}</tbody></table></div>
-    </div>`;
+  if (!ADMIN_USERS && !ADMIN_LOADING) loadAdminUsers();
+
+  const list = ADMIN_USERS || [];
+  const pending = list.filter(u => !u.active);
+  const loading = !ADMIN_USERS && ADMIN_LOADING;
+  const rows = list.map(u => {
+    const id = apiId(u);
+    const self = isMe(u);
+    const isAdmin = u.role === 'admin';
+    const roleCell = isAdmin
+      ? '<span class="pill"><span class="dot"></span>Administrator</span>'
+      : `<select class="select" onchange="setRole('${id}',this.value)" ${self ? 'disabled' : ''}>${['patient', 'doctor'].map(r => `<option value="${r}" ${r === u.role ? 'selected' : ''}>${r}</option>`).join('')}</select>`;
+
+    return `<tr data-q="${esc((u.name + ' ' + u.email + ' ' + u.role).toLowerCase())}">
+      <td><div class="name-cell">${avatar(u, 32)}<div><b>${esc(u.name)}</b><small>${esc(u.email)}</small></div></div></td>
+      <td>${roleCell}</td>
+      <td>${u.active ? '<span class="pill pill--completed"><span class="dot"></span>Active</span>' : '<span class="pill pill--pending"><span class="dot"></span>Pending</span>'}</td>
+      <td>${esc(u.specialization || u.spec || u.phone || '—')}</td>
+      <td class="right"><div class="cell-actions">${self || isAdmin ? '<span class="hint tiny">' + (isAdmin ? 'Primary admin' : 'You') + '</span>' : `<button class="btn btn--${u.active ? 'danger' : 'primary'} btn--sm" onclick="toggleUser('${id}')">${u.active ? 'Deactivate' : 'Activate'}</button>`}</div></td>
+    </tr>`;
+  }).join('');
+
+  const body = loading
+    ? `<div class="card"><div class="empty"><b>Loading accounts…</b><p>Reading users from the MediLife API.</p></div></div>`
+    : `<div class="card">
+        <div class="toolbar"><label class="search-field" style="margin:0"><span class="input-wrap">${icon('search')}<input class="input" type="search" placeholder="Search people, email, role…" oninput="filterCards(this)"></span></label>
+        <span class="hint">Only ${esc(ME.email)} can change access. The admin never sees clinical notes.</span></div>
+        <div class="table-wrap"><table><thead><tr><th>Person</th><th>Role</th><th>Status</th><th>Details</th><th class="right">Access</th></tr></thead><tbody>${rows || '<tr><td colspan="5"><div class="empty"><b>No accounts yet</b><p>New registrations appear here for approval.</p></div></td></tr>'}</tbody></table></div>
+      </div>`;
+
+  return pageHead('Users & roles', list.length + ' accounts · ' + pending.length + ' waiting for approval', `${liveChip()}<button class="btn btn--primary" onclick="addUserDialog()">${icon('plus')} Create account</button>`) +
+    (pending.length ? `<div class="card" style="margin-bottom:16px"><div class="card-head"><div><h2>Awaiting approval</h2><p>New registrations cannot sign in until you activate them</p></div><span class="pill pill--pending">${pending.length} pending</span></div>
+      ${pending.map(u => `<div class="list-row" style="cursor:default">${avatar(u, 32)}<div style="min-width:0"><b>${esc(u.name)}</b><small>${esc(u.email)} · patient registration</small></div><button class="btn btn--primary btn--sm" onclick="approveUser('${apiId(u)}')">Approve</button></div>`).join('')}
+    </div>` : '') + body;
 }
 function appointments() {
   const counts = s => DB.appts.filter(a => a.status === s).length;
@@ -1570,19 +1725,20 @@ function exportMe() {
 }
 function resetDemo() {
   askConfirm({
-    title: 'Reset the demo workspace?',
-    body: 'All changes made in this browser will be replaced by the original sample clinic. You will be signed out.',
-    confirmLabel: 'Reset demo data',
+    title: 'Reset the sample records?',
+    body: 'All sample records changed in this browser will be replaced. Your server account and password are not changed.',
+    confirmLabel: 'Reset sample records',
     danger: true,
     onConfirm() {
       DB = Store.reset();
       VIEWED.clear();
       ME = null;
+      if (API) API.logout();
       sessionStorage.removeItem('ml.me');
       LAST_ROUTE = '';
       if (location.hash) location.hash = '';
       else go();
-      toast('Demo data restored', 'info');
+      toast('Sample records restored', 'info');
     }
   });
 }
@@ -1602,32 +1758,75 @@ function markAllRead() {
   go({ quiet: true });
   toast('All notifications marked read');
 }
-function toggleUser(id) {
-  const u = U(id);
-  if (u.id === ME.id) return toast('You cannot deactivate your own account', 'error');
-  u.active = !u.active;
-  log('User ' + u.name + ' active=' + u.active);
-  save();
-  go({ quiet: true });
-  toast(u.name + (u.active ? ' activated' : ' deactivated'), u.active ? 'ok' : 'info');
+async function toggleUser(id) {
+  const u = (ADMIN_USERS || []).find(x => apiId(x) === id);
+
+  if (!u) return;
+  if (isMe(u)) return toast('You cannot deactivate your own account', 'error');
+
+  if (DEMO_MODE) {
+    u.active = !u.active;
+    log('User ' + u.name + ' active=' + u.active);
+    save();
+    go({ quiet: true });
+    toast(u.name + (u.active ? ' activated' : ' deactivated'), u.active ? 'ok' : 'info');
+    return;
+  }
+
+  try {
+    await API.setActive(id, !u.active);
+    toast(u.name + (u.active ? ' deactivated' : ' activated'), u.active ? 'info' : 'ok');
+    refreshAdminUsers();
+  } catch (error) {
+    toast(error.message, 'error');
+  }
 }
-function approveUser(id) {
-  const u = U(id);
-  u.active = true;
-  notify(u.id, 'Your account has been approved by the clinic.');
-  log('Approved ' + u.name);
-  save();
-  go({ quiet: true });
-  toast(u.name + ' approved');
+async function approveUser(id) {
+  const u = (ADMIN_USERS || []).find(x => apiId(x) === id);
+
+  if (!u) return;
+
+  if (DEMO_MODE) {
+    u.active = true;
+    notify(u.id, 'Your account has been approved by the clinic.');
+    log('Approved ' + u.name);
+    save();
+    go({ quiet: true });
+    toast(u.name + ' approved');
+    return;
+  }
+
+  try {
+    await API.setActive(id, true);
+    toast(u.name + ' approved');
+    refreshAdminUsers();
+  } catch (error) {
+    toast(error.message, 'error');
+  }
 }
-function setRole(id, r) {
-  const u = U(id);
-  if (u.id === ME.id) return toast('You cannot change your own role', 'error');
-  u.role = r;
-  log('Role ' + u.name + ' → ' + r);
-  save();
-  go({ quiet: true });
-  toast('Role updated');
+async function setRole(id, role) {
+  const u = (ADMIN_USERS || []).find(x => apiId(x) === id);
+
+  if (!u) return;
+  if (isMe(u)) return toast('You cannot change your own role', 'error');
+
+  if (DEMO_MODE) {
+    u.role = role;
+    log('Role ' + u.name + ' → ' + role);
+    save();
+    go({ quiet: true });
+    toast('Role updated');
+    return;
+  }
+
+  try {
+    await API.setRole(id, role);
+    toast('Role updated to ' + role);
+    refreshAdminUsers();
+  } catch (error) {
+    toast(error.message, 'error');
+    go({ quiet: true });
+  }
 }
 function saveHours(f, id) {
   const v = fd(f);
@@ -1781,32 +1980,51 @@ function announce(f) {
   return false;
 }
 function addUserDialog() {
-  openDialog(dialogHead('Create an account', 'The account is active immediately and uses the demo password.') +
-    `<div class="dlg-body"><form id="newUser" onsubmit="return addUser(this)">
+  openDialog(dialogHead('Create an account', 'The account is active immediately and can sign in.') +
+    `<div class="dlg-body"><form id="newUser" onsubmit="addUser(this);return false;">
       <div class="form-grid">
-        <label class="field"><span>Full name</span><input class="input" name="name" required placeholder="Full name"></label>
-        <label class="field"><span>Email</span><input class="input" type="email" name="email" required placeholder="name@clinic.demo"></label>
+        <label class="field"><span>Full name</span><input class="input" name="name" required minlength="2" placeholder="Full name"></label>
+        <label class="field"><span>Email</span><input class="input" type="email" name="email" required placeholder="name@clinic.com"></label>
         <label class="field"><span>Role</span><select class="select" name="role"><option value="patient">Patient</option><option value="doctor">Doctor</option></select></label>
-        <label class="field"><span>Speciality <em>(doctors)</em></span><input class="input" name="spec" placeholder="e.g. Cardiology"></label>
+        <label class="field"><span>Temporary password</span><input class="input" type="password" name="password" required minlength="8" placeholder="At least 8 characters"></label>
       </div>
-      <p class="dlg-note">Prototype accounts use the password <b>demo</b>.</p>
+      <p class="dlg-note">Share the temporary password with the person. Only the primary administrator can manage access.</p>
     </form></div>
     <div class="dlg-foot"><button class="btn btn--outline" onclick="closeDialog()">Cancel</button><button class="btn btn--primary" type="submit" form="newUser">Create account</button></div>`, { wide: true });
 }
-function addUser(f) {
+async function addUser(f) {
   const v = fd(f);
   const email = String(v.email).trim().toLowerCase();
-  if (DB.users.some(u => u.email === email)) { toast('An account already uses this email', 'error'); return false; }
-  if (v.role === 'doctor') {
-    DB.users.push({ id: uid('d'), role: 'doctor', name: v.name, spec: v.spec || 'General Medicine', room: 'R-200', phone: '', email, pass: 'demo', active: true, hours: { start: '09:00', end: '17:00', days: [1, 2, 3, 4, 5] } });
-  } else {
-    DB.users.push({ id: uid('p'), role: 'patient', name: v.name, email, pass: 'demo', active: true, phone: '', emergency: '', dob: '', blood: '', allergies: [], conditions: [], access: [] });
+
+  if (DEMO_MODE) {
+    if (DB.users.some(u => u.email === email)) { toast('An account already uses this email', 'error'); return false; }
+    if (v.role === 'doctor') {
+      DB.users.push({ id: uid('d'), role: 'doctor', name: v.name, spec: 'General Medicine', room: 'R-200', phone: '', email, pass: v.password, active: true, hours: { start: '09:00', end: '17:00', days: [1, 2, 3, 4, 5] } });
+    } else {
+      DB.users.push({ id: uid('p'), role: 'patient', name: v.name, email, pass: v.password, active: true, phone: '', emergency: '', dob: '', blood: '', allergies: [], conditions: [], access: [] });
+    }
+    log('Created user ' + v.name);
+    save();
+    closeDialog();
+    toast('Account created');
+    go({ quiet: true });
+    return false;
   }
-  log('Created user ' + v.name);
-  save();
-  closeDialog();
-  toast('Account created');
-  go({ quiet: true });
+
+  try {
+    await API.createUser({
+      name: v.name.trim(),
+      email: email,
+      password: v.password,
+      role: v.role
+    });
+    closeDialog();
+    toast('Account created');
+    refreshAdminUsers();
+  } catch (error) {
+    toast(error.message, 'error');
+  }
+
   return false;
 }
 
@@ -1884,7 +2102,7 @@ function renderLanding() {
             <h1>Your health, organized. Your care, <em>connected</em>.</h1>
             <p class="hero-lead">MediLife brings the medical dossier, appointments, documents and prescriptions into one live workspace — so patients, doctors and clinic teams always see the same picture.</p>
             <div class="hero-actions">
-              <button class="btn btn--primary" onclick="demoSignIn('patient@medilife.demo')">${icon('activity')} Open the live demo</button>
+              <a class="btn btn--primary" href="#/register">${icon('user')} Create patient account</a>
               <a class="btn btn--outline" href="#/login">Sign in to your workspace</a>
             </div>
             <div class="hero-trust">
@@ -1937,7 +2155,7 @@ function renderLanding() {
           <article class="feature"><span class="feature-icon tone-teal">${icon('activity')}</span><h3>Live clinic pulse</h3><p>Status changes, notifications and schedules update in place, with a live sync across tabs.</p></article>
         </div>
         <div class="section-head" style="margin-top:34px;margin-bottom:0">
-          <p class="hint">Every feature above is clickable in the demo — the same interface patients, doctors and administrators see.</p>
+          <p class="hint">Every feature above is part of the same interface patients, doctors and administrators use.</p>
         </div>
       </div>
     </section>
@@ -1962,7 +2180,7 @@ function renderLanding() {
         <div class="section-head">
           <span class="eyebrow"><span class="dot"></span>For your role</span>
           <h2>One clinic, three focused workspaces.</h2>
-          <p>Open any of them now — the demo data is fictional and ready to explore.</p>
+          <p>Sign in with your approved account to open the workspace for your role.</p>
         </div>
         <div class="roles">
           <article class="role role--featured">
@@ -2016,7 +2234,7 @@ function renderLanding() {
               <li><span class="tick">${icon('check')}</span><div><b>Doctor-by-doctor consent</b>Patients choose who can open their dossier and can revoke it at any time.</div></li>
               <li><span class="tick">${icon('check')}</span><div><b>Administrators stay non-clinical</b>Clinic management never exposes notes, documents or clinical summaries.</div></li>
               <li><span class="tick">${icon('check')}</span><div><b>Audit trail</b>Sensitive reads and writes are recorded with user, time and action.</div></li>
-              <li><span class="tick">${icon('check')}</span><div><b>Clear prototype boundary</b>This demo uses fictional data in browser storage — not production security.</div></li>
+              <li><span class="tick">${icon('check')}</span><div><b>Clear sample-data boundary</b>Account access is enforced by the API. Clinical screens still use sample records in this browser.</div></li>
             </ul>
           </div>
           <div class="security-card" aria-hidden="true">
@@ -2036,11 +2254,16 @@ function renderLanding() {
         <div class="cta">
           <span class="eyebrow" style="color:#7fe9dc"><span class="dot"></span>Ready when you are</span>
           <h2>See the whole clinic in one live workspace.</h2>
-          <p>Open the demo as a patient, a doctor or an administrator. No sign-up, no real data, nothing to install.</p>
+          <p>Sign in with your approved account, or create a patient account to request access.</p>
           <div class="cta-actions">
-            <button class="btn btn--primary" onclick="demoSignIn('patient@medilife.demo')">${icon('user')} Patient demo</button>
-            <button class="btn btn--on-dark" onclick="demoSignIn('doctor@medilife.demo')">${icon('stethoscope')} Doctor demo</button>
-            <button class="btn btn--on-dark" onclick="demoSignIn('admin@medilife.demo')">${icon('shield')} Admin demo</button>
+            ${DEMO_MODE ? `
+              <button class="btn btn--primary" onclick="demoSignIn('patient@medilife.demo')">${icon('user')} Patient demo</button>
+              <button class="btn btn--on-dark" onclick="demoSignIn('doctor@medilife.demo')">${icon('stethoscope')} Doctor demo</button>
+              <button class="btn btn--on-dark" onclick="demoSignIn('admin@medilife.demo')">${icon('shield')} Admin demo</button>
+            ` : `
+              <a class="btn btn--primary" href="#/login">${icon('user')} Sign in</a>
+              <a class="btn btn--on-dark" href="#/register">${icon('plus')} Create patient account</a>
+            `}
           </div>
         </div>
       </div>
@@ -2054,14 +2277,14 @@ function renderLanding() {
               <span class="brand-mark">${icon('cross')}</span>
               <span class="brand-word"><b>Medi<i>Life</i></b><em>${t('tagShort')}</em></span>
             </a>
-            <p>A connected care workspace prototype for dossiers, appointments, documents and clinic operations.</p>
+            <p>A connected care workspace for dossiers, appointments, documents and clinic operations.</p>
           </div>
           <div class="foot-col"><h4>Product</h4><a href="#features" onclick="return jumpTo('features')">Features</a><a href="#how" onclick="return jumpTo('how')">How it works</a><a href="#roles" onclick="return jumpTo('roles')">Role workspaces</a><a href="#security" onclick="return jumpTo('security')">Security & consent</a></div>
           <div class="foot-col"><h4>Access</h4><a href="#/login">Sign in</a><a href="#/register">Create patient account</a><a href="#/login" onclick="demoSignIn('doctor@medilife.demo');return false;">Doctor demo</a><a href="#/login" onclick="demoSignIn('admin@medilife.demo');return false;">Admin demo</a></div>
           <div class="foot-col"><h4>Clinic</h4><span class="hint" style="display:block;font-size:.85rem;color:var(--ink-soft);padding:4px 0">${esc(DB.clinic.name)}</span><span class="hint" style="display:block;padding:4px 0">${esc(DB.clinic.hours)}</span><span class="hint" style="display:block;padding:4px 0">${esc(DB.clinic.phone)}</span></div>
         </div>
         <div class="foot-bottom">
-          <span>© ${new Date().getFullYear()} MediLife. Fictional prototype for demonstration — not for real patient data.</span>
+          <span>© ${new Date().getFullYear()} MediLife. Sample clinical data only — do not enter real patient data.</span>
           <span>Built as a single-page HTML, CSS and JavaScript application.</span>
         </div>
       </div>
@@ -2085,9 +2308,9 @@ function renderLogin() {
           <li>${icon('calendar')} Live scheduling with conflict protection</li>
           <li>${icon('activity')} Updates that follow you across pages and tabs</li>
         </ul>
-        <div class="auth-quote">“The right record, in the right hands, at the right moment — without the chase.”<b>MediLife product preview</b></div>
+        <div class="auth-quote">“The right record, in the right hands, at the right moment — without the chase.”<b>MediLife care platform</b></div>
       </div>
-      <p class="tiny" style="color:#7f9aac">Fictional demo data · no real patient information</p>
+      <p class="tiny" style="color:#7f9aac">Sample clinical data only · accounts are protected by the API</p>
     </aside>
     <main class="auth-main">
       <div class="auth-card">
@@ -2097,9 +2320,9 @@ function renderLogin() {
         </a>
         <h1>Welcome back</h1>
         <p class="lead">Sign in to your MediLife workspace.</p>
-        <form onsubmit="return doLogin(this)">
-          <label class="field"><span>Email</span><input class="input" name="email" type="email" autocomplete="username" required placeholder="you@medilife.demo"></label>
-          <label class="field"><span>Password</span><input class="input" name="pass" type="password" autocomplete="current-password" required placeholder="demo"></label>
+        <form onsubmit="doLogin(this);return false;">
+          <label class="field"><span>Email</span><input class="input" name="email" type="email" autocomplete="username" required placeholder="you@example.com"></label>
+          <label class="field"><span>Password</span><input class="input" name="pass" type="password" autocomplete="current-password" required placeholder="Your password"></label>
           <button class="btn btn--primary btn--block">Sign in</button>
         </form>
         <div class="auth-divider"><span>Or explore a demo role</span></div>
@@ -2109,7 +2332,7 @@ function renderLogin() {
           <button class="demo-btn" onclick="demoSignIn('admin@medilife.demo')">${avatar('Sana Ben Ali', 26)}<span>Admin<small>Clinic operations</small></span></button>
         </div>
         <p class="auth-foot">New patient? <a href="#/register">Create an account</a> · <a href="#/">Back to website</a></p>
-        <p class="auth-note">Prototype: simulated sign-in, fictional records, browser-only storage. Demo password is <b>demo</b>.</p>
+        <p class="auth-note">Accounts are checked by the MediLife API. Only the primary administrator can approve access.</p>
       </div>
     </main>
   </div>`;
@@ -2131,7 +2354,7 @@ function renderRegister() {
           <li>${icon('check')} Grant or revoke consent at any time</li>
         </ul>
       </div>
-      <p class="tiny" style="color:#7f9aac">Fictional demo data · no real patient information</p>
+      <p class="tiny" style="color:#7f9aac">Sample clinical data only · accounts are protected by the API</p>
     </aside>
     <main class="auth-main">
       <div class="auth-card">
@@ -2141,14 +2364,14 @@ function renderRegister() {
         </a>
         <h1>Create a patient account</h1>
         <p class="lead">An administrator will approve your request.</p>
-        <form onsubmit="return doReg(this)">
+        <form onsubmit="doReg(this);return false;">
           <label class="field"><span>Full name</span><input class="input" name="name" required minlength="3" placeholder="First and last name"></label>
           <label class="field"><span>Email</span><input class="input" name="email" type="email" required placeholder="you@example.com"></label>
-          <label class="field"><span>Password</span><input class="input" name="pass" type="password" required minlength="4" placeholder="Choose a demo password"></label>
+          <label class="field"><span>Password</span><input class="input" name="pass" type="password" required minlength="8" placeholder="At least 8 characters"></label>
           <button class="btn btn--primary btn--block">Request account</button>
         </form>
         <p class="auth-foot">Already registered? <a href="#/login">Sign in</a> · <a href="#/">Back to website</a></p>
-        <p class="auth-note">Prototype only — approval is simulated and no data leaves this browser.</p>
+        <p class="auth-note">Accounts are stored on the clinic server. An administrator must approve every new account.</p>
       </div>
     </main>
   </div>`;
@@ -2159,8 +2382,24 @@ function renderRegister() {
 const VIEWS = { dashboard, dossier, documents, calendar, doctors, meds, notifications, settings, patients, users, appointments, schedules, stats, audit };
 
 /* -------------------------------------------------------------------- boot */
-applyLang();
-const sid = sessionStorage.getItem('ml.me');
-if (sid) ME = DB.users.find(u => u.id === sid && u.active) || null;
-LAST_DAY = today();
-go();
+async function boot() {
+  applyLang();
+
+  if (DEMO_MODE) {
+    const sid = sessionStorage.getItem('ml.me');
+    if (sid) ME = DB.users.find(u => u.id === sid && u.active) || null;
+  } else if (API && API.token()) {
+    try {
+      const data = await API.me();
+      ME = adoptUser(data.user);
+    } catch (error) {
+      API.logout();
+      ME = null;
+    }
+  }
+
+  LAST_DAY = today();
+  go();
+}
+
+boot();

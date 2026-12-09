@@ -37,7 +37,8 @@ async function seedDoctor() {
         name,
         email,
         password,
-        role: "doctor"
+        role: "doctor",
+        active: true
       });
       console.log("Doctor user account created");
     } else if (user.role !== "doctor") {

@@ -627,6 +627,13 @@ kbd{
 [dir="rtl"] .sidebar{border-right:0;border-left:1px solid #0a1c2e}
 [dir="rtl"] .nav-link.is-active::before{left:auto;right:-14px;border-radius:3px 0 0 3px}
 
+/* Demo sign-in is hidden unless demo mode is explicitly enabled. */
+html[data-demo="off"] [onclick*="demoSignIn"],
+html[data-demo="off"] .demo-grid,
+html[data-demo="off"] .auth-divider {
+  display: none !important;
+}
+
 /* ------------------------------------------------------------ dashboard bits */
 .dash-grid{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:16px;align-items:start}
 .dash-col{display:grid;gap:16px;min-width:0}

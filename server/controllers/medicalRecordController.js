@@ -8,6 +8,9 @@ const {
 
 const { findUserById } = require("../models/User");
 const { findDoctorByUserId } = require("../models/Doctor");
+const {
+  hasPatientDoctorRelationship
+} = require("../models/Appointment");
 
 // POST /api/medical-records
 // Only doctors can create medical records
@@ -41,6 +44,18 @@ async function createRecord(req, res) {
     if (!doctor) {
       return res.status(404).json({
         message: "Doctor profile not found"
+      });
+    }
+
+    const hasRelationship = await hasPatientDoctorRelationship(
+      doctor._id.toString(),
+      patientId
+    );
+
+    if (!hasRelationship) {
+      return res.status(403).json({
+        message:
+          "A non-cancelled appointment with this patient is required"
       });
     }
 

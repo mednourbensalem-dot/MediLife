@@ -1,17 +1,22 @@
-
 const express = require("express");
-
 const router = express.Router();
 
 const {
   authenticateToken,
-  authorizeRoles
+  requirePrimaryAdmin
 } = require("../middleware/authMiddleware");
 
 const {
   findUserById,
   publicUser
 } = require("../models/User");
+
+const {
+  getUsers,
+  createManagedUser,
+  changeUserRole,
+  changeUserAccess
+} = require("../controllers/userController");
 
 // GET /api/users/me
 router.get("/me", authenticateToken, async (req, res) => {
@@ -24,13 +29,12 @@ router.get("/me", authenticateToken, async (req, res) => {
       });
     }
 
-    res.json({
+    return res.json({
       message: "Authenticated successfully",
       user: publicUser(user)
     });
-
   } catch (error) {
-    res.status(500).json({
+    return res.status(500).json({
       message: "Could not retrieve user"
     });
   }
@@ -40,12 +44,28 @@ router.get("/me", authenticateToken, async (req, res) => {
 router.get(
   "/admin",
   authenticateToken,
-  authorizeRoles("admin"),
+  requirePrimaryAdmin,
   (req, res) => {
     res.json({
       message: "Welcome, administrator!"
     });
   }
+);
+
+// Admin access management
+router.get("/", authenticateToken, requirePrimaryAdmin, getUsers);
+router.post("/", authenticateToken, requirePrimaryAdmin, createManagedUser);
+router.patch(
+  "/:id/role",
+  authenticateToken,
+  requirePrimaryAdmin,
+  changeUserRole
+);
+router.patch(
+  "/:id/active",
+  authenticateToken,
+  requirePrimaryAdmin,
+  changeUserAccess
 );
 
 module.exports = router;

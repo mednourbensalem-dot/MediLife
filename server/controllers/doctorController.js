@@ -6,7 +6,7 @@ const {
   getAvailableDoctors
 } = require("../models/Doctor");
 
-const { findUserById, publicUser } = require("../models/User");
+const { findUserById } = require("../models/User");
 
 // Create doctor profile
 async function createProfile(req, res) {
@@ -56,7 +56,9 @@ async function getDoctor(req, res) {
     res.json({
       doctor: {
         ...doctor,
-        user: user ? publicUser(user) : null
+        user: user
+          ? { name: user.name, role: user.role }
+          : null
       }
     });
   } catch (error) {

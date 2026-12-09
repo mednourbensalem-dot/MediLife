@@ -1,14 +1,15 @@
-
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 
 const {
   createUser,
   findUserByEmail,
+  primaryAdminEmail,
   publicUser
 } = require("../models/User");
 
-// Generate JWT token
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 function generateToken(user) {
   if (!process.env.JWT_SECRET) {
     throw new Error("JWT_SECRET is missing");
@@ -21,12 +22,13 @@ function generateToken(user) {
     },
     process.env.JWT_SECRET,
     {
-      expiresIn: process.env.JWT_EXPIRES_IN || "1h"
+      expiresIn: process.env.JWT_EXPIRES_IN || "8h"
     }
   );
 }
 
 // POST /api/auth/register
+// Public registration always creates an inactive patient account.
 async function register(req, res) {
   try {
     const { name, email, password } = req.body;
@@ -37,34 +39,46 @@ async function register(req, res) {
       });
     }
 
-    if (typeof name !== "string" ||
-        typeof email !== "string" ||
-        typeof password !== "string") {
+    if (
+      typeof name !== "string" ||
+      typeof email !== "string" ||
+      typeof password !== "string"
+    ) {
       return res.status(400).json({
         message: "Invalid input format"
       });
     }
 
-    if (password.length < 8) {
+    const normalizedEmail = email.trim().toLowerCase();
+
+    if (!EMAIL_PATTERN.test(normalizedEmail)) {
       return res.status(400).json({
-        message: "Password must contain at least 8 characters"
+        message: "Enter a valid email address"
       });
     }
 
-    // Public registration always creates a patient.
-    // Never accept role from the request body.
+    if (normalizedEmail === primaryAdminEmail()) {
+      return res.status(403).json({
+        message: "This email is reserved for the primary administrator"
+      });
+    }
+
+    if (password.length < 8 || password.length > 72) {
+      return res.status(400).json({
+        message: "Password must contain between 8 and 72 characters"
+      });
+    }
+
     const user = await createUser({
-      name,
-      email,
+      name: name.trim(),
+      email: normalizedEmail,
       password,
-      role: "patient"
+      role: "patient",
+      active: false
     });
 
-    const token = generateToken(user);
-
     return res.status(201).json({
-      message: "Registration successful",
-      token,
+      message: "Registration successful. An administrator must activate the account.",
       user: publicUser(user)
     });
 
@@ -77,6 +91,17 @@ async function register(req, res) {
 
     if (error.message === "Email already registered") {
       return res.status(409).json({
+        message: error.message
+      });
+    }
+
+    if (
+      error.message === "Invalid email address" ||
+      error.message.includes("Name must") ||
+      error.message.includes("Password must") ||
+      error.message.includes("reserved for")
+    ) {
+      return res.status(400).json({
         message: error.message
       });
     }
@@ -121,6 +146,12 @@ async function login(req, res) {
     if (!passwordMatches) {
       return res.status(401).json({
         message: "Invalid email or password"
+      });
+    }
+
+    if (user.active === false) {
+      return res.status(403).json({
+        message: "This account is waiting for administrator approval"
       });
     }
 

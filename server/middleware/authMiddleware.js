@@ -1,8 +1,10 @@
-
 const jwt = require("jsonwebtoken");
 
-// Verify JWT token
-function authenticateToken(req, res, next) {
+const { findUserById, primaryAdminEmail } = require("../models/User");
+
+// Verify the token, then load the current role from the database.
+// A role change or deactivation applies immediately, even with an old token.
+async function authenticateToken(req, res, next) {
   const authHeader = req.headers.authorization;
 
   if (!authHeader || !authHeader.startsWith("Bearer ")) {
@@ -11,29 +13,43 @@ function authenticateToken(req, res, next) {
     });
   }
 
-  const token = authHeader.split(" ")[1];
+  const token = authHeader.slice("Bearer ".length).trim();
+
+  let decoded;
 
   try {
-    const decoded = jwt.verify(
-      token,
-      process.env.JWT_SECRET
-    );
-
-    req.user = {
-      id: decoded.sub,
-      role: decoded.role
-    };
-
-    next();
-
+    decoded = jwt.verify(token, process.env.JWT_SECRET);
   } catch (error) {
     return res.status(401).json({
       message: "Invalid or expired token"
     });
   }
+
+  try {
+    const user = await findUserById(decoded.sub);
+
+    if (!user || user.active === false) {
+      return res.status(401).json({
+        message: "Account is inactive or no longer exists"
+      });
+    }
+
+    req.user = {
+      id: user._id.toString(),
+      role: user.role,
+      email: user.email
+    };
+
+    return next();
+  } catch (error) {
+    console.error("Authentication lookup failed:", error.message);
+
+    return res.status(500).json({
+      message: "Could not verify the account"
+    });
+  }
 }
 
-// Check user role
 function authorizeRoles(...allowedRoles) {
   return (req, res, next) => {
     if (!req.user) {
@@ -48,11 +64,31 @@ function authorizeRoles(...allowedRoles) {
       });
     }
 
-    next();
+    return next();
   };
+}
+
+function requirePrimaryAdmin(req, res, next) {
+  if (!req.user) {
+    return res.status(401).json({
+      message: "Authentication required"
+    });
+  }
+
+  if (
+    req.user.role !== "admin" ||
+    req.user.email !== primaryAdminEmail()
+  ) {
+    return res.status(403).json({
+      message: "Only the primary administrator can manage access"
+    });
+  }
+
+  return next();
 }
 
 module.exports = {
   authenticateToken,
-  authorizeRoles
+  authorizeRoles,
+  requirePrimaryAdmin
 };

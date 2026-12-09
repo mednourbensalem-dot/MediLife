@@ -274,6 +274,26 @@ async function cancelAppointment(id, userId, role) {
   return await findAppointmentById(id);
 }
 
+// A doctor may add clinical data only for a patient with an appointment.
+async function hasPatientDoctorRelationship(doctorId, patientId) {
+  if (!ObjectId.isValid(doctorId) || !ObjectId.isValid(patientId)) {
+    return false;
+  }
+
+  const appointment = await getDB()
+    .collection(COLLECTION)
+    .findOne(
+      {
+        doctorId: new ObjectId(doctorId),
+        patientId: new ObjectId(patientId),
+        status: { $ne: "cancelled" }
+      },
+      { projection: { _id: 1 } }
+    );
+
+  return Boolean(appointment);
+}
+
 // Export functions
 module.exports = {
   createAppointmentIndexes,
@@ -281,5 +301,6 @@ module.exports = {
   findAppointmentById,
   getPatientAppointments,
   getDoctorAppointments,
-  cancelAppointment
+  cancelAppointment,
+  hasPatientDoctorRelationship
 };
